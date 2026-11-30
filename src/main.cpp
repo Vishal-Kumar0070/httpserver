@@ -5,6 +5,41 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include "HttpParser.h"
+
+static bool sendAll(int fd, const std::string& data) {
+    size_t sent = 0;
+    while (sent < data.size()) {
+        ssize_t n = send(fd, data.data() + sent, data.size() - sent, 0);
+        if (n <= 0) return false;
+        sent += n;
+    }
+    return true;
+}
+
+static void sendResponse(int fd, int code, const std::string& reason,
+                         const std::string& contentType, const std::string& body) {
+    std::string resp =
+        "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\n"
+        "Content-Type: " + contentType + "\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "Connection: close\r\n"
+        "\r\n" + body;
+    sendAll(fd, resp);
+}
+
+// Keeps reading until the blank line that ends the headers.
+static bool readRequest(int fd, std::string& raw) {
+    const size_t MAX_HEADER_BYTES = 8192;
+    char buf[4096];
+    while (raw.find("\r\n\r\n") == std::string::npos) {
+        if (raw.size() > MAX_HEADER_BYTES) return false;
+        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) return false;
+        raw.append(buf, n);
+    }
+    return true;
+}
 
 int main(int argc, char* argv[]) {
     int port = (argc > 1) ? std::atoi(argv[1]) : 8080;
@@ -36,26 +71,30 @@ int main(int argc, char* argv[]) {
         int client_fd = accept(server_fd, nullptr, nullptr);
         if (client_fd < 0) { perror("accept"); continue; }
 
-        // 5a. Read the request and print it so we can see it
-        char buf[4096];
-        ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
-        if (n > 0) {
-            std::cout << "---- received " << n << " bytes ----\n";
-            std::cout.write(buf, n);
-            std::cout << "\n";
+               std::string raw;
+        if (!readRequest(client_fd, raw)) {
+            sendResponse(client_fd, 400, "Bad Request", "text/plain", "Bad Request\n");
+            close(client_fd);
+            continue;
         }
 
-        // 5b. Send a valid HTTP response
-        std::string body = "<html><body><h1>Hello from my server!</h1></body></html>";
-        std::string response =
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/html\r\n"
-            "Content-Length: " + std::to_string(body.size()) + "\r\n"
-            "Connection: close\r\n"
-            "\r\n" + body;
-        send(client_fd, response.c_str(), response.size(), 0);
+        HttpRequest req;
+        ParseResult result = parseRequest(raw, req);
 
-        // 6. Hang up
+        if (result == ParseResult::VersionNotSupported) {
+            sendResponse(client_fd, 505, "HTTP Version Not Supported",
+                         "text/plain", "HTTP Version Not Supported\n");
+        } else if (result == ParseResult::BadRequest || req.headers.count("host") == 0) {
+            sendResponse(client_fd, 400, "Bad Request", "text/plain", "Bad Request\n");
+        } else {
+            std::string body = "Method:  " + req.method + "\n"
+                               "Path:    " + req.path + "\n"
+                               "Version: " + req.version + "\n"
+                               "Headers:\n";
+            for (const auto& [name, value] : req.headers)
+                body += "  " + name + ": " + value + "\n";
+            sendResponse(client_fd, 200, "OK", "text/plain", body);
+        }
         close(client_fd);
     }
 }
