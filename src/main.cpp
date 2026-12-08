@@ -6,6 +6,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include "HttpParser.h"
+#include "StaticFiles.h"
 
 static bool sendAll(int fd, const std::string& data) {
     size_t sent = 0;
@@ -18,14 +19,27 @@ static bool sendAll(int fd, const std::string& data) {
 }
 
 static void sendResponse(int fd, int code, const std::string& reason,
-                         const std::string& contentType, const std::string& body) {
+                         const std::string& contentType, const std::string& body,
+                         const std::string& extraHeaders = "") {
     std::string resp =
         "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\n"
         "Content-Type: " + contentType + "\r\n"
         "Content-Length: " + std::to_string(body.size()) + "\r\n"
-        "Connection: close\r\n"
+        "Connection: close\r\n" + extraHeaders +
         "\r\n" + body;
     sendAll(fd, resp);
+}
+
+static std::string reasonPhrase(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 403: return "Forbidden";
+        case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 500: return "Internal Server Error";
+        default:  return "Unknown";
+    }
 }
 
 // Keeps reading until the blank line that ends the headers.
@@ -86,14 +100,13 @@ int main(int argc, char* argv[]) {
                          "text/plain", "HTTP Version Not Supported\n");
         } else if (result == ParseResult::BadRequest || req.headers.count("host") == 0) {
             sendResponse(client_fd, 400, "Bad Request", "text/plain", "Bad Request\n");
+        } else if (req.method != "GET") {
+            sendResponse(client_fd, 405, "Method Not Allowed", "text/plain",
+                         "Method Not Allowed\n", "Allow: GET\r\n");
         } else {
-            std::string body = "Method:  " + req.method + "\n"
-                               "Path:    " + req.path + "\n"
-                               "Version: " + req.version + "\n"
-                               "Headers:\n";
-            for (const auto& [name, value] : req.headers)
-                body += "  " + name + ": " + value + "\n";
-            sendResponse(client_fd, 200, "OK", "text/plain", body);
+            FileResult f = serveStatic("www", req.path);
+            sendResponse(client_fd, f.status, reasonPhrase(f.status),
+                         f.contentType, f.body);
         }
         close(client_fd);
     }
