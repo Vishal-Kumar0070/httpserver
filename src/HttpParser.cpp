@@ -49,8 +49,13 @@ ParseResult parseRequest(const std::string& raw, HttpRequest& req) {
         if (colon == std::string::npos || colon == 0)
             return ParseResult::BadRequest;
 
-        req.headers[toLower(header.substr(0, colon))] =
-            trim(header.substr(colon + 1));
+        std::string name = header.substr(0, colon);
+        // HTTP forbids whitespace between the name and the colon ("Host : x").
+        // Accepting it is a classic request-smuggling ingredient, so we reject it.
+        if (name.find_first_of(" \t") != std::string::npos)
+            return ParseResult::BadRequest;
+
+        req.headers[toLower(name)] = trim(header.substr(colon + 1));
         pos = end + 2;
     }
     return ParseResult::Ok;

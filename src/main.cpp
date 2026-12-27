@@ -1,113 +1,146 @@
-#include <iostream>
-#include <string>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <sys/resource.h>
 #include <unistd.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include "HttpParser.h"
-#include "StaticFiles.h"
 
-static bool sendAll(int fd, const std::string& data) {
-    size_t sent = 0;
-    while (sent < data.size()) {
-        ssize_t n = send(fd, data.data() + sent, data.size() - sent, 0);
-        if (n <= 0) return false;
-        sent += n;
+#include "Config.h"
+#include "Logger.h"
+#include "Net.h"
+#include "Server.h"
+
+volatile std::sig_atomic_t g_stop = 0;
+
+// A signal handler may only do trivial things. We just raise a flag; the main
+// loops notice it within half a second and shut down cleanly.
+static void onSignal(int) { g_stop = 1; }
+
+static void usage(const char* prog) {
+    std::printf(
+        "Usage: %s [port] [options]\n"
+        "  --port N        port to listen on (default 8080)\n"
+        "  --mode M        thread | pool | epoll   (default epoll)\n"
+        "  --threads N     worker threads for pool mode (default 8)\n"
+        "  --root DIR      folder to serve (default ./www)\n"
+        "  --timeout SEC   max seconds to receive a request / idle limit (default 10)\n"
+        "  -v              log one line per request\n"
+        "  -h              this help\n",
+        prog);
+}
+
+static bool toInt(const char* s, int lo, int hi, int& out) {
+    char* end = nullptr;
+    long v = std::strtol(s, &end, 10);
+    if (*s == '\0' || *end != '\0' || v < lo || v > hi) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+static bool parseArgs(int argc, char** argv, Config& cfg) {
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto need = [&](const char* name) -> const char* {
+            if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", name); return nullptr; }
+            return argv[++i];
+        };
+        const char* v = nullptr;
+        if (a == "-h" || a == "--help") { usage(argv[0]); std::exit(0); }
+        else if (a == "-v" || a == "--verbose") cfg.verbose = true;
+        else if (a == "--port") {
+            if (!(v = need("--port")) || !toInt(v, 1, 65535, cfg.port)) { std::fprintf(stderr, "bad port\n"); return false; }
+        } else if (a == "--threads") {
+            if (!(v = need("--threads")) || !toInt(v, 1, 1024, cfg.threads)) { std::fprintf(stderr, "bad thread count\n"); return false; }
+        } else if (a == "--timeout") {
+            if (!(v = need("--timeout")) || !toInt(v, 1, 3600, cfg.requestTimeoutSec)) { std::fprintf(stderr, "bad timeout\n"); return false; }
+        } else if (a == "--root") {
+            if (!(v = need("--root"))) return false;
+            cfg.docRoot = v;
+        } else if (a == "--mode") {
+            if (!(v = need("--mode"))) return false;
+            std::string m = v;
+            if (m == "thread") cfg.mode = Mode::Thread;
+            else if (m == "pool") cfg.mode = Mode::Pool;
+            else if (m == "epoll") cfg.mode = Mode::Epoll;
+            else { std::fprintf(stderr, "unknown mode '%s'\n", v); return false; }
+        } else if (!a.empty() && a[0] != '-') {
+            if (!toInt(a.c_str(), 1, 65535, cfg.port)) { std::fprintf(stderr, "bad port '%s'\n", a.c_str()); return false; }
+        } else {
+            std::fprintf(stderr, "unknown option '%s'\n", a.c_str());
+            return false;
+        }
     }
     return true;
 }
 
-static void sendResponse(int fd, int code, const std::string& reason,
-                         const std::string& contentType, const std::string& body,
-                         const std::string& extraHeaders = "") {
-    std::string resp =
-        "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\n"
-        "Content-Type: " + contentType + "\r\n"
-        "Content-Length: " + std::to_string(body.size()) + "\r\n"
-        "Connection: close\r\n" + extraHeaders +
-        "\r\n" + body;
-    sendAll(fd, resp);
+// Each connection uses one file descriptor, and the default per-process limit
+// (often 1024) is low for a server. Raise the soft limit up to the hard limit.
+static void raiseFdLimit(Config& cfg) {
+    rlimit rl{};
+    if (::getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    rlim_t want = rl.rlim_max < 65536 ? rl.rlim_max : 65536;
+    if (rl.rlim_cur < want) {
+        rl.rlim_cur = want;
+        ::setrlimit(RLIMIT_NOFILE, &rl);
+        ::getrlimit(RLIMIT_NOFILE, &rl);
+    }
+    // keep a safety margin of fds for the listen socket, epoll fd, files, stdout, ...
+    long usable = static_cast<long>(rl.rlim_cur) - 64;
+    if (usable < 16) usable = 16;
+    if (cfg.maxConnections > usable) cfg.maxConnections = static_cast<int>(usable);
 }
 
-static std::string reasonPhrase(int code) {
-    switch (code) {
-        case 200: return "OK";
-        case 400: return "Bad Request";
-        case 403: return "Forbidden";
-        case 404: return "Not Found";
-        case 405: return "Method Not Allowed";
-        case 500: return "Internal Server Error";
-        default:  return "Unknown";
+static const char* modeName(Mode m) {
+    switch (m) {
+        case Mode::Thread: return "thread-per-connection";
+        case Mode::Pool:   return "thread-pool";
+        case Mode::Epoll:  return "epoll";
     }
-}
-
-// Keeps reading until the blank line that ends the headers.
-static bool readRequest(int fd, std::string& raw) {
-    const size_t MAX_HEADER_BYTES = 8192;
-    char buf[4096];
-    while (raw.find("\r\n\r\n") == std::string::npos) {
-        if (raw.size() > MAX_HEADER_BYTES) return false;
-        ssize_t n = recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) return false;
-        raw.append(buf, n);
-    }
-    return true;
+    return "?";
 }
 
 int main(int argc, char* argv[]) {
-    int port = (argc > 1) ? std::atoi(argv[1]) : 8080;
+    Config cfg;
+    if (!parseArgs(argc, argv, cfg)) { usage(argv[0]); return 2; }
 
-    // 1. Create a TCP socket
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) { perror("socket"); return 1; }
-
-    // Let us restart the server immediately without "Address already in use"
-    int opt = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    // 2. Bind to a port on all network interfaces
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons(port);
-    if (bind(server_fd, (sockaddr*)&addr, sizeof(addr)) < 0) {
-        perror("bind");
-        return 1;
+    if (!std::filesystem::is_directory(cfg.docRoot)) {
+        std::fprintf(stderr, "document root '%s' is not a directory (run from the project folder or use --root)\n",
+                     cfg.docRoot.c_str());
+        return 2;
     }
 
-    // 3. Start listening
-    if (listen(server_fd, 128) < 0) { perror("listen"); return 1; }
-    std::cout << "Listening on port " << port << "\n";
+    // Phase 4a: writing to a client that already hung up raises SIGPIPE, whose default
+    // action kills the process. Ignore it; send() then just fails with EPIPE.
+    std::signal(SIGPIPE, SIG_IGN);
 
-    // 4. Serve clients, one at a time (for now)
-    while (true) {
-        int client_fd = accept(server_fd, nullptr, nullptr);
-        if (client_fd < 0) { perror("accept"); continue; }
+    // Ctrl+C / kill -> set g_stop. No SA_RESTART, so blocking calls return early with EINTR.
+    struct sigaction sa{};
+    sa.sa_handler = onSignal;
+    sigemptyset(&sa.sa_mask);
+    ::sigaction(SIGINT, &sa, nullptr);
+    ::sigaction(SIGTERM, &sa, nullptr);
 
-               std::string raw;
-        if (!readRequest(client_fd, raw)) {
-            sendResponse(client_fd, 400, "Bad Request", "text/plain", "Bad Request\n");
-            close(client_fd);
-            continue;
-        }
+    raiseFdLimit(cfg);
+    logger::setEnabled(cfg.verbose);
 
-        HttpRequest req;
-        ParseResult result = parseRequest(raw, req);
+    int listenFd = createListenSocket(cfg.port, cfg.mode == Mode::Epoll);
+    if (listenFd < 0) return 1;
 
-        if (result == ParseResult::VersionNotSupported) {
-            sendResponse(client_fd, 505, "HTTP Version Not Supported",
-                         "text/plain", "HTTP Version Not Supported\n");
-        } else if (result == ParseResult::BadRequest || req.headers.count("host") == 0) {
-            sendResponse(client_fd, 400, "Bad Request", "text/plain", "Bad Request\n");
-        } else if (req.method != "GET") {
-            sendResponse(client_fd, 405, "Method Not Allowed", "text/plain",
-                         "Method Not Allowed\n", "Allow: GET\r\n");
-        } else {
-            FileResult f = serveStatic("www", req.path);
-            sendResponse(client_fd, f.status, reasonPhrase(f.status),
-                         f.contentType, f.body);
-        }
-        close(client_fd);
+    std::printf("httpserver listening on port %d  [mode: %s%s, root: %s, timeout: %ds]\n",
+                cfg.port, modeName(cfg.mode),
+                cfg.mode == Mode::Pool ? (", threads: " + std::to_string(cfg.threads)).c_str() : "",
+                cfg.docRoot.c_str(), cfg.requestTimeoutSec);
+    std::fflush(stdout);
+
+    switch (cfg.mode) {
+        case Mode::Thread: runThreadPerConnection(cfg, listenFd); break;
+        case Mode::Pool:   runThreadPool(cfg, listenFd);          break;
+        case Mode::Epoll:  runEpoll(cfg, listenFd);               break;
     }
+
+    ::close(listenFd);
+    std::printf("shut down cleanly\n");
+    return 0;
 }

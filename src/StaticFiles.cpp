@@ -3,10 +3,13 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
 #include <unordered_map>
 
 namespace fs = std::filesystem;
+
+// Files bigger than this are refused instead of being loaded into memory.
+// (A production server would stream them with sendfile(); see README "limitations".)
+static const std::uintmax_t kMaxFileBytes = 32ull * 1024 * 1024;
 
 static int hexVal(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -90,10 +93,15 @@ FileResult serveStatic(const std::string& docRoot, const std::string& rawPath) {
 
     if (!fs::is_regular_file(target, ec)) return error(404, "Not Found");
 
-    // 6. Read the file and return it
+    // 6. Read the file in one go and return it
+    std::uintmax_t size = fs::file_size(target, ec);
+    if (ec) return error(500, "Internal Server Error");
+    if (size > kMaxFileBytes) return error(500, "File too large to serve");
+
     std::ifstream file(target, std::ios::binary);
     if (!file) return error(403, "Forbidden");
-    std::ostringstream contents;
-    contents << file.rdbuf();
-    return {200, mimeType(target.extension().string()), contents.str()};
+    std::string body(static_cast<size_t>(size), '\0');
+    if (size > 0 && !file.read(&body[0], static_cast<std::streamsize>(size)))
+        return error(500, "Internal Server Error");
+    return {200, mimeType(target.extension().string()), std::move(body)};
 }
