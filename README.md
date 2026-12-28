@@ -136,10 +136,12 @@ Results vary from run to run on WSL2 (epoll at 100 connections measured 19.9k, 2
 
 ### Profiling
 
-Counting system calls with `strace -c -f -p $(pgrep -x server)` over 1000 requests on one keep-alive connection showed
-about 18 syscalls per request, only 3 of them networking (`epoll_wait`, `recvfrom`, `sendto`). The rest were path and
-file handling: repeated `readlink` calls from `canonical()`, `getcwd`, `stat`, and `open`/`read`/`close`. Most of the CPU
-per request therefore goes into resolving and reading the file, not the I/O model.
+Counting system calls with `strace -c -f ./server --mode epoll` while `wrk -t4 -c100` ran
+(2,173 requests served) showed about 19 syscalls per request: 17 for path and file handling
+(11 failing `readlink` calls from `canonical()`, 2 `newfstatat`, `getcwd`, `openat`, `read`,
+`close`) and only about 2 for networking (`recvfrom`, `sendto`; `epoll_wait` is spread over many
+events). These are counts per request, not CPU time. Most per-request work is therefore
+resolving and reading the file, not the I/O model.
 
 ## Known limitations and next steps
 
