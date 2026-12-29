@@ -105,9 +105,9 @@ Memory safety was checked with `make debug` (AddressSanitizer + UBSan) under `wr
 
 ## Benchmarks
 
-Machine: WSL2 Ubuntu on a 12-core laptop. `wrk` and the server run on the same machine.
+Machine: WSL2 Ubuntu, 12 CPU cores. `wrk` and the server run on the same machine.
 Command: `bash tests/bench.sh 30`, which runs `wrk -t4 -c<N> -d30s --latency http://localhost:8080/` against each mode.
-Serving the 188-byte `index.html`, keep-alive connections.
+Serving the 185-byte `index.html` (a 407-byte response including headers) over keep-alive connections.
 
 | Mode | Connections | Requests/sec | Avg latency | p99 latency | Peak memory | Notes |
 |---|---|---|---|---|---|---|
