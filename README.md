@@ -105,7 +105,7 @@ Memory safety was checked with `make debug` (AddressSanitizer + UBSan) under `wr
 
 ## Benchmarks
 
-Machine: WSL2 Ubuntu, 12 CPU cores. `wrk` and the server run on the same machine.
+Machine: WSL2 Ubuntu, 12 logical CPUs (`nproc`). `wrk` and the server run on the same machine.
 Command: `bash tests/bench.sh 30`, which runs `wrk -t4 -c<N> -d30s --latency http://localhost:8080/` against each mode.
 Serving the 185-byte `index.html` (a 407-byte response including headers) over keep-alive connections.
 
@@ -128,9 +128,10 @@ Results vary from run to run on WSL2 (epoll at 100 connections measured 19.9k, 2
 - **Thread-per-connection has the highest throughput** (about 72k req/s at both loads), but memory grows with the number of
   threads: 8.8 MB at 101 threads, 36.2 MB at 1001.
 - **epoll uses a constant 4-5 MB and one thread**, but it is the slowest in throughput because a single event loop can use
-  only one of the 12 cores.
+  only one of the 12 logical CPUs.
 - **The thread pool starves clients under keep-alive**: a worker stays with one connection until it closes, so with more
-  connections than workers the rest wait, and hundreds of requests time out.
+  connections than workers the rest wait, and hundreds of requests time out. Re-running the pool with `--threads 1024` at 1,000 connections removed the timeouts
+  (86,326 req/s, p99 20.5 ms), which confirms the cause.
 - **Latency follows throughput in this test.** Every connection sends its next request as soon as it gets a response, so
   average latency is about *connections / throughput* (Little's law): for epoll at 1000 connections, 1000 / 18,982 = 52.7 ms.
 
